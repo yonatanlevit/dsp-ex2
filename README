@@ -1,0 +1,219 @@
+# DSP Assignment 2 - Knowledge Base for Word Prediction (deleted estimation, Hadoop MapReduce on EMR)
+
+## Students
+
+Name: יונתן לויט 
+Name: אמיר חבישי 
+
+## Flow
+
+```
+ Google 3-gram corpus (S3, one 122 GB LZO SequenceFile, ~12.4 billion rows: "w1 w2 w3 TAB year TAB count ...")
+                                              |
+                                              v
+ +---------------------------------------------------------------------------------------------------+
+ | JOB 1  COUNT                        (pairs and stripes versions)                                  |
+ |  map:    parse row -> drop stop words / pure punctuation / malformed rows                         |
+ |          year even -> part 0 (c0), year odd -> part 1 (c1); merge adjacent rows in the mapper     |
+ |          pairs:   <"w1 w2 w3", (c0, c1)>       stripes: <"w1 w2", {w3 -> (c0, c1)}>               |
+ |  reduce: sum per trigram                       -> counters N, N0, N1                              |
+ +---------------------------------------------------------------------------------------------------+
+                                              |   trigram -> (r0, r1)
+                                              v
+ +---------------------------------------------------------------------------------------------------+
+ | JOB 2  DELETED ESTIMATION           (shared by both versions)                                     |
+ |  map:    <(r0, STATS), (1, r1)>   <(r1, STATS), (1, r0)>   <(r0 + r1, TRIGRAM), "w1 w2 w3">       |
+ |  shuffle: partition by r, sort STATS before TRIGRAM, one reduce call per r                        |
+ |  reduce: A = N_r^0 + N_r^1,  B = T_r^01 + T_r^10   ->   q_r = B / A for each trigram with that r  |
+ |          (A = 0 -> skipped, counted as EMPTY_DENOMINATOR)                                         |
+ +---------------------------------------------------------------------------------------------------+
+                                              |   "w1 w2" -> (w3, q)
+                                              v
+                driver samples prefixes from Job 2's output -> range boundaries on "w1 w2"
+                                              |
+                                              v
+ +---------------------------------------------------------------------------------------------------+
+ | JOB 3  NORMALIZE AND ORDER          (pairs and stripes versions)                                  |
+ |  pairs:   <(prefix, STAR), q> + <(prefix, REC, q, w3)>; sort: prefix, STAR first, q desc, w3      |
+ |           one reduce call per prefix: S = sum of STAR values, emit q / S in order                 |
+ |  stripes: <"w1 w2", {w3 -> q}>; reducer holds one prefix's table, S = sum, sort by q desc, w3     |
+ |  partition by prefix range -> part-r-00000 < part-r-00001 < ... (globally ordered)                |
+ +---------------------------------------------------------------------------------------------------+
+                                              |
+                                              v
+                 output: "w1 w2 w3 TAB P(w3 | w1 w2)", ordered by w1w2 ascending,
+                         then by probability descending
+
+ Launcher (local machine) -> EMR cluster (emr-7.14.0, m4.large) -> one step per variant runs the
+ driver, which chains Job 1 -> Job 2 -> Job 3 and writes stats.txt; the cluster terminates itself.
+```
+
+## Output
+
+Final knowledge base (pairs implementation, full corpus):
+  s3://dsp-ex2-trigrams-304354238884/runs/full-agg-v1/pairs-agg/output/     (16 part files, 7,534,145 rows, 281 MB)
+Same output from the stripes implementation (same rows and order, probabilities equal within 1e-9):
+  s3://dsp-ex2-trigrams-304354238884/runs/full-agg-v1/stripes-agg/output/
+
+Public download (no AWS login needed), the whole knowledge base in one ordered file (7,534,145 lines, 284 MB):
+  https://dsp-ex2-trigrams-304354238884.s3.amazonaws.com/runs/full-agg-v1/pairs-agg/output/knowledge-base.txt
+It is the 16 pairs part files concatenated in order. The part files themselves are also public at the
+same URL ending in part-r-00000 ... part-r-00015 (for stripes, replace "pairs-agg" with "stripes-agg").
+Listing the folder is not allowed, so open files by their URL.
+
+Each output line is   w1 w2 w3 TAB P(w3 | w1 w2)
+The output directory holds part-r-00000, part-r-00001, ... Read the part files in name order:
+Job 3 range-partitions by the prefix "w1 w2", so concatenating the files in that order gives one list
+ordered by w1w2 ascending (UTF-8 byte order) and, within each w1w2, by probability descending
+(ties broken by w3 ascending). knowledge-base.txt above is exactly that concatenation.
+
+Reports: reports/statistics.md and reports/analysis.md.
+
+## How to build and run
+
+Requirements: Java 17+ and Maven. Pinned to emr-7.14.0 (Hadoop 3.4.2, Amazon Corretto 17).
+
+  mvn package                      # builds both jars:
+                                   # mapreduce/target/trigram-kb-job.jar        the MapReduce job
+                                   # launcher/target/trigram-kb-launcher.jar    the EMR launcher
+
+Local run on a text file of corpus rows (ngram TAB year TAB count TAB pages TAB volumes):
+  hadoop jar mapreduce/target/trigram-kb-job.jar pairs   INPUT RUN_DIR --input-format text --reducers 2
+  hadoop jar mapreduce/target/trigram-kb-job.jar stripes INPUT RUN_DIR --input-format text --reducers 2
+
+EMR (us-east-1; credentials from the default AWS provider chain, i.e. ~/.aws/credentials):
+  java -jar launcher/target/trigram-kb-launcher.jar launch --bucket BUCKET --create-bucket \
+       --jar mapreduce/target/trigram-kb-job.jar --steps pairs,stripes [--instances 9] [--max-splits K] --confirm
+  java -jar launcher/target/trigram-kb-launcher.jar wait    --cluster-id CLUSTER_ID   # poll until terminated
+  java -jar launcher/target/trigram-kb-launcher.jar active                            # active clusters, live instances
+  java -jar launcher/target/trigram-kb-launcher.jar stats   --bucket BUCKET --run-id RUN_ID
+  java -jar launcher/target/trigram-kb-launcher.jar download --bucket BUCKET --run-id RUN_ID --to DIR
+  java -jar launcher/target/trigram-kb-launcher.jar cleanup --bucket BUCKET --run-id RUN_ID --confirm
+
+The runs behind the reports:
+  java -jar launcher/target/trigram-kb-launcher.jar launch --bucket BUCKET --jar mapreduce/target/trigram-kb-job.jar \
+       --steps pairs,stripes --instances 9 --split-mb 256 --confirm                    # full corpus, with aggregation
+  ... --steps pairs:noagg,stripes:noagg --instances 9 --split-mb 256 --confirm         # full corpus, without
+  ... --steps pairs,stripes,pairs:noagg,stripes:noagg --instances 3 --max-splits 8 --confirm   # 8-split sample
+
+Step specs: pairs, stripes, pairs:noagg, stripes:noagg (":noagg" = without local aggregation).
+Without --confirm, `launch` only prints the plan. It refuses to start if the account's running
+instances plus the new cluster would exceed the lab limit of 9, never retries RunJobFlow, and every
+step terminates the cluster on failure. Driver options: --reducers N, --no-combiner, --max-splits K
+(read only K evenly spaced input splits), --split-mb M, --map-output-compress, --input-format seq|text.
+
+Each driver run writes under its run directory: job1-counts/, job2-scores/, output/ (the final list),
+boundaries.bin, skew/ and stats.txt. A job is treated as complete only if its output has _SUCCESS and
+the driver wrote its _counters file; complete jobs are skipped on rerun (use a new run directory
+whenever the code or settings change).
+
+## The corpus
+
+s3://datasets.elasticmapreduce/ngrams/books/20090715/eng-us-all/3gram/data is ONE 122 GB SequenceFile
+(LongWritable row number -> Text "w1 w2 w3 TAB year TAB match_count TAB page_count TAB volume_count"),
+block-compressed with com.hadoop.compression.lzo.LzoCodec, about 12.2 billion rows. Verified by
+decoding the first and a middle 8 MB of the file: a trigram's yearly rows are adjacent, and every
+trigram has a total match count of at least 40 (Google's inclusion threshold).
+EMR 7 does not ship hadoop-lzo with its native library, so the job jar bundles a pure-Java codec under
+the class name the file header asks for (aircompressor), and the jobs run with the user classpath first.
+Because the corpus is a single file, small test runs use --max-splits K (K evenly spaced splits).
+
+## Design
+
+Definitions. For each trigram: r0 = its count in part 0, r1 = its count in part 1, r = r0 + r1 (the
+whole-corpus count, as instructed). N_r^a = number of trigrams with count r in part a; T_r^ab = total
+count in part b of those trigrams.
+
+  P_del(w1w2w3) = (T_r^01 + T_r^10) / (N * (N_r^0 + N_r^1)) = q_r / N,
+  q_r = B / A, A = N_r^0 + N_r^1, B = T_r^01 + T_r^10.
+
+The output is the conditional probability P(w3 | w1w2) = P_del(w1w2w3) / sum over w3' of
+P_del(w1w2w3'). N cancels, so Job 2 emits q_r (a double; N * A is never formed, it could overflow a
+long) and Job 3 normalizes q within each prefix. N, N0 and N1 are still computed and reported.
+
+Corpus split: by publication year parity. Even years form part 0, odd years part 1. Every corpus row
+is one (trigram, year), so whole rows are assigned and counts are never split. Each part is a real
+sub-corpus covering the whole time span; the per-part totals N0 and N1 are reported (balance).
+
+Stop words (and our extension of the list): a trigram is dropped before counting if any of its tokens
+is in eng-stopwords.txt, matched case-insensitively (tokens are lowercased only for the comparison).
+Our extension: a trigram is also dropped if a token has no letters and no digits (pure punctuation
+such as "," "." "--"; a token like "'s" is kept because it has a letter). Tokens are otherwise kept as they appear, so
+counts are case-sensitive and number tokens such as "1984" are kept. Rows that are not three
+non-empty tokens with a numeric year and count are dropped as malformed (in the corpus these are
+n-grams with empty tokens).
+
+Rows omitted from the output, all counted with Hadoop counters (numbers for the full run below):
+  EMPTY_DENOMINATOR  - trigrams whose r has N_r^0 + N_r^1 = 0 (no trigram has per-part count r).
+                       Skipped, as instructed.
+  ZERO_MASS_PREFIXES / ZERO_MASS_ROWS - prefixes whose continuations all have q = 0 (B = 0), so the
+                       normalization would be 0/0. The prefix and its rows are omitted.
+  ZERO_SCORE_ROWS    - rows with q = 0 under a prefix whose total is positive. They are KEPT with P = 0.
+
+Pipeline (three jobs per implementation, chained by one driver; Job 2 is shared):
+
+  Job 1  Count            pairs:   key "w1 w2 w3"      value (c0, c1)
+                          stripes: key "w1 w2"         value stripe {w3 -> (c0, c1)}
+                          output (both): trigram -> (r0, r1); counters N, N0, N1
+                          partitioner: hash of the key; sort, grouping and combiner grouping: Text bytes
+  Job 2  Deleted estimation (shared)
+                          for each trigram the mapper emits
+                            <(r0, STATS), (1, r1)> if r0 > 0,  <(r1, STATS), (1, r0)> if r1 > 0
+                            (a single <(k, STATS), (2, 2k)> when r0 == r1 == k)
+                            <(r0 + r1, TRIGRAM), trigram>
+                          partitioner: r; sort and combiner grouping: (r, tag) with STATS first;
+                          reducer grouping: r. One reduce call per r sums A and B from the STATS
+                          values (they arrive first) and then scores that r's trigrams with q = B/A.
+                          All state is local to the call. The value is a tagged union.
+                          output: "w1 w2" -> (w3, q)
+  Job 3  Normalize and order
+                          pairs:   key (prefix, tag, q, w3); the mapper emits <(prefix, STAR), q> and
+                                   <(prefix, REC, q, w3), q>. Sort: prefix, STAR first, q descending,
+                                   w3. Reducer grouping: prefix. One call sums the STAR values into S,
+                                   then streams the continuations (already in output order) as q / S.
+                                   Combiner grouping: the full sort order (STAR sums shrink, REC
+                                   records pass through).
+                          stripes: key "w1 w2", value stripe {w3 -> q}. The reducer holds one
+                                   prefix's Hsum, computes S, sorts by q descending then w3.
+                          partitioner (both): range partitioner on the prefix. The driver samples
+                          prefixes from Job 2's output (a capped number of files, positions and
+                          samples) and writes distinct, strictly increasing boundaries itself; with
+                          too few distinct prefixes it lowers the reducer count, and empty input gets
+                          one reducer and no boundaries.
+
+Pairs vs. stripes. Pairs Job 3 uses order inversion: every continuation also  
+emits a STAR record, doubling the map output, in exchange for no memory at all; with the combiner the  
+STAR records shrink to about one per prefix per map task. Stripes sends one record per prefix per  
+map task after combining but keeps one prefix's table in memory.
+
+Memory assumptions.
+
+- Pairs: no tables in memory. The Job 1 mapper keeps only the current trigram's running counts.
+- Stripes: one prefix's Hsum (all next words of one w1w2) in the Job 1 and Job 3 combiners and
+reducers, which the assignment allows. The Job 1 mapper's partial stripe (adjacent rows of the
+current prefix) is a subset of that same Hsum. Measured maximum stripe size: see statistics.
+- No step stores a table from r to its n-grams: Job 2 streams the trigrams of each r.
+
+Local aggregation. Job 1 mappers merge adjacent rows of the same trigram (pairs) or prefix (stripes)
+and flush when the key changes and in cleanup(); every job also has a combiner. --no-combiner turns
+off all local aggregation in every job (the single-record STATS merge in Job 2 stays on: it combines
+two contributions of one input record, not records). Records sent from mappers to reducers are
+computed per map task as MAP_OUTPUT_RECORDS - COMBINE_INPUT_RECORDS + COMBINE_OUTPUT_RECORDS and
+summed over the map tasks; this stays exact when the combiner runs repeatedly or a record skips it.
+Benchmark runs turn map output compression off so the byte counts are comparable.
+
+## Full-corpus results (run full-agg-v1, 9 x m4.large, about 45 minutes per implementation)
+
+Rows read 12,368,376,963. Dropped before counting: 8,870,966,562 for a stop word, 1,332,048,037 for a
+pure-punctuation token, 1,868,195,127 malformed (n-grams with empty tokens). Kept 297,167,237 rows:
+N = 1,429,247,979 trigram instances (N0 = 723,480,826 even years, N1 = 705,767,153 odd years),
+7,541,053 distinct trigrams.
+
+Omitted from the output, by reason:
+  EMPTY_DENOMINATOR   6,908 trigrams (they are the most frequent ones: every trigram with r >= 100,000,
+                      e.g. "New York City", "World War II"; see reports/analysis.md)
+  ZERO_MASS_PREFIXES  0 prefixes (ZERO_MASS_ROWS 0)
+Kept with P = 0: ZERO_SCORE_ROWS 0.
+Output: 7,534,145 rows for 2,739,956 prefixes.
+
+Record counts, sizes and distinct keys for every job and variant: reports/statistics.md.
